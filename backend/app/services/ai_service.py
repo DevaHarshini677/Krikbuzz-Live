@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import json
 import logging
 
@@ -15,16 +15,61 @@ client = (
     if GEMINI_API_KEY else None
 )
 
+from collections import deque
+from time import monotonic
+
 semaphore = asyncio.Semaphore(2)
 commentary_semaphore = asyncio.Semaphore(1)
+budget_lock = asyncio.Lock()
+
+request_times = deque()
+background_times = deque()
+
+MAX_REQUESTS_PER_MINUTE = 10
+MAX_BACKGROUND_PER_MINUTE = 3
+
+cooldown_until = 0.0
+
+
+async def reserve_request(background=False):
+    async with budget_lock:
+        now = monotonic()
+
+        while request_times and now - request_times[0] >= 60:
+            request_times.popleft()
+
+        while background_times and now - background_times[0] >= 60:
+            background_times.popleft()
+
+        if now < cooldown_until:
+            return False
+
+        if len(request_times) >= MAX_REQUESTS_PER_MINUTE:
+            return False
+
+        if background and len(background_times) >= MAX_BACKGROUND_PER_MINUTE:
+            return False
+
+        request_times.append(now)
+
+        if background:
+            background_times.append(now)
+
+        return True
 
 
 async def generate(prompt, instruction, max_tokens=250, background=False):
+    global cooldown_until
+
     if client is None:
         return None
 
     try:
         async with (commentary_semaphore if background else semaphore):
+
+            if not await reserve_request(background):
+                return None
+
             response = await asyncio.wait_for(
                 client.aio.models.generate_content(
                     model=GEMINI_MODEL,
@@ -38,10 +83,23 @@ async def generate(prompt, instruction, max_tokens=250, background=False):
                 timeout=15
             )
 
-        return response.text.strip() if response.text else None
+            return response.text.strip() if response.text else None
 
     except Exception as exc:
-        logger.warning("Gemini request failed: %s (code=%s)", type(exc).__name__, getattr(exc, "code", "unknown"))
+        code = getattr(exc, "code", "unknown")
+
+        if str(code) == "429":
+            async with budget_lock:
+                cooldown_until = monotonic() + 60
+
+            logger.warning("Gemini rate limited. Cooling down for 60 seconds.")
+        else:
+            logger.warning(
+                "Gemini request failed: %s (code=%s)",
+                type(exc).__name__,
+                code
+            )
+
         return None
 
 
