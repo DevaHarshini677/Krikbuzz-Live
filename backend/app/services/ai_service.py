@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+import httpx
 
 from google import genai
 from google.genai import types
@@ -58,7 +60,7 @@ async def reserve_request(background=False):
         return True
 
 
-async def generate(prompt, instruction, max_tokens=250, background=False):
+async def generate_gemini(prompt, instruction, max_tokens=250, background=False):
     global cooldown_until
 
     if client is None:
@@ -101,6 +103,117 @@ async def generate(prompt, instruction, max_tokens=250, background=False):
             )
 
         return None
+
+
+
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+
+openrouter_lock = asyncio.Lock()
+openrouter_times = deque()
+openrouter_cooldown = 0.0
+
+
+async def generate_openrouter(prompt, instruction, max_tokens=250):
+    global openrouter_cooldown
+
+    if not OPENROUTER_API_KEY:
+        return None
+
+    async with openrouter_lock:
+        now = monotonic()
+
+        while openrouter_times and now - openrouter_times[0] >= 60:
+            openrouter_times.popleft()
+
+        if now < openrouter_cooldown:
+            return None
+
+        if len(openrouter_times) >= 10:
+            return None
+
+        openrouter_times.append(now)
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as session:
+            response = await session.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": OPENROUTER_MODEL,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": instruction
+                        },
+                        {
+                            "role": "user",
+                            "content": prompt
+                        }
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": max_tokens
+                }
+            )
+
+            if response.status_code == 429:
+                async with openrouter_lock:
+                    openrouter_cooldown = monotonic() + 60
+
+                logger.warning("OpenRouter rate limited.")
+                return None
+
+            if response.status_code != 200:
+                logger.warning(
+                    "OpenRouter HTTP error: %s",
+                    response.status_code
+                )
+                return None
+
+            result = response.json()
+            content = result["choices"][0]["message"]["content"]
+
+            if isinstance(content, str) and content.strip():
+                logger.info("OpenRouter fallback successful.")
+                return content.strip()
+
+    except Exception as exc:
+        logger.warning(
+            "OpenRouter request failed: %s",
+            type(exc).__name__
+        )
+
+    return None
+
+
+async def generate(prompt, instruction, max_tokens=250, background=False):
+    try:
+        result = await asyncio.wait_for(
+            generate_gemini(
+                prompt,
+                instruction,
+                max_tokens,
+                background
+            ),
+            timeout=8
+        )
+    except asyncio.TimeoutError:
+        result = None
+
+    if result:
+        return result
+
+    if background:
+        return None
+
+    return await generate_openrouter(
+        prompt,
+        instruction,
+        max_tokens
+    )
 
 
 async def generate_commentary(ball):
