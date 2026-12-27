@@ -155,7 +155,7 @@ async def generate_openrouter(prompt, instruction, max_tokens=250):
                         }
                     ],
                     "temperature": 0.1,
-                    "max_tokens": max_tokens
+                    "max_tokens": max(512, max_tokens)
                 }
             )
 
