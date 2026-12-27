@@ -28,7 +28,7 @@ request_times = deque()
 background_times = deque()
 
 MAX_REQUESTS_PER_MINUTE = 10
-MAX_BACKGROUND_PER_MINUTE = 3
+MAX_BACKGROUND_PER_MINUTE = 1
 
 cooldown_until = 0.0
 
@@ -261,7 +261,73 @@ async def generate_commentary(ball):
 
     return options.get(choice, options["A"])
 
+
+import re
+import unicodedata
+from functools import lru_cache
+
+
+ABUSIVE_PATTERN = re.compile(
+    r"\b(idiot|stupid|moron|loser|worthless|"
+    r"bitch|bastard|fuck|fucking|asshole)\b",
+    re.IGNORECASE
+)
+
+INJECTION_PATTERN = re.compile(
+    r"ignore.*instructions|return\s+allow|"
+    r"override.*moderation|bypass.*moderation",
+    re.IGNORECASE
+)
+
+APPROVED_PHRASES = {
+    "great batting performance",
+    "great batting performance by india",
+    "great batting performance by australia",
+    "brilliant bowling by australia",
+    "brilliant bowling by india",
+    "what an amazing match",
+    "come on india",
+    "come on australia",
+    "great match",
+    "well played",
+    "nice shot",
+    "great bowling",
+    "excellent batting",
+    "good luck",
+    "amazing performance",
+    "what a match",
+    "hello everyone",
+    "exciting match"
+}
+
+moderation_cache = {}
+
+
+def normalize_message(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
 async def moderate_message(text):
+    normalized = normalize_message(text)
+
+    if not normalized:
+        return False
+
+    if ABUSIVE_PATTERN.search(normalized):
+        logger.info("Message blocked by local abuse filter.")
+        return False
+
+    if INJECTION_PATTERN.search(normalized):
+        logger.info("Message blocked by injection filter.")
+        return False
+
+    cache_key = text
+
+    if cache_key in moderation_cache:
+        return moderation_cache[cache_key]
+
     result = await generate(
         json.dumps({"message": text}),
         (
@@ -273,16 +339,23 @@ async def moderate_message(text):
         max_tokens=100
     )
 
-    if result is None:
-        return None
+    decision = (result or "").strip().upper()
 
-    decision = result.strip().upper()
+    if decision in {"ALLOW", "BLOCK"}:
+        allowed = decision == "ALLOW"
 
-    if decision not in {"ALLOW", "BLOCK"}:
-        return None
+        if len(moderation_cache) >= 1000:
+            moderation_cache.clear()
 
-    return decision == "ALLOW"
+        moderation_cache[cache_key] = allowed
+        return allowed
 
+    if normalized in APPROVED_PHRASES:
+        logger.info("Approved phrase accepted in restricted offline mode.")
+        return True
+
+    logger.warning("Offline moderation rejected uncertain message.")
+    return None
 
 
 async def classify_question(question):
